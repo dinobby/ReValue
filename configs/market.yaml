@@ -1,0 +1,143 @@
+# The prediction-market experiment: every setting of the main experiment in one file.
+#
+#   python -m revalue.serve    --config configs/market.yaml --model <id> --gpus 0 --port 8001    # one vLLM server
+#   python -m revalue.generate --config configs/market.yaml                                      # the attempts
+#   python -m revalue.market   --config configs/market.yaml                                      # condense + trade
+#   python -m revalue.report   --config configs/market.yaml                                      # tables
+
+# ---------------------------------------------------------------- traders
+# The market always has three traders. Each seat holds a model, given by its full Hugging Face id (an entry of
+# `models:` below). The models in the seats also write the attempts: every seat contributes
+# `pool.attempts_per_trader` attempts of its model, so the pool has 3 x attempts_per_trader attempts per question
+# (15 by default).
+#
+# Any assignment works, including one model in two or all three seats (15 attempts of that model, traded by three
+# independently seeded instances of it that share its server).
+#
+# The seat order below is the one used in our runs. It only enters the seeded shuffles (execution order, tie
+# breaks), so keep it to reproduce our numbers.
+traders:
+  trader_1: RedHatAI/Muse-Glimmer-30B-FP8-block
+  trader_2: RedHatAI/gemma-4-31B-it-FP8-block
+  trader_3: Qwen/Qwen3.8-27B-FP8
+
+# ---------------------------------------------------------------- model families
+# What a model family's chat template fixes, whatever the size or quantization of the checkpoint. A checkpoint under
+# `models:` names its family and inherits these fields; to add another size of a family, only `models:` changes.
+#
+#   reasoning_parser  vLLM --reasoning-parser that splits the thinking from the reply
+#   reasoning_effort  value passed to the chat template as reasoning_effort / reasoning_strength (null: the template
+#                     has no such flag); always the highest level the template accepts
+#   think_open        text the chat template's generation prompt is followed by when the model starts thinking
+#   think_close       text that ends the thinking and opens the reply
+#                     (think_open / think_close are only used for a forced pick, see market.forced_pick)
+#   multimodal        vision-language checkpoints (prompts are text-only)
+#   trust_remote_code optional, default false
+#   min_vllm          optional, oldest vLLM that can serve the family
+families:
+  qwen3:
+    reasoning_parser: qwen3
+    reasoning_effort: xhigh
+    think_open: ""
+    think_close: "</think>\n\n"
+    multimodal: true
+
+  gemma4:
+    reasoning_parser: gemma4
+    reasoning_effort: null
+    think_open: "<|channel>thought\n"
+    think_close: "<channel|>"
+    multimodal: true
+
+  muse_glimmer:
+    reasoning_parser: muse_glimmer
+    reasoning_effort: xhigh
+    think_open: " to=self<|message|>"
+    think_close: "<|eom|><|start|>assistant<|message|>"
+    multimodal: true
+    min_vllm: "0.28.0"
+
+# ---------------------------------------------------------------- models
+# One entry per checkpoint that can take a seat, keyed by its full Hugging Face id. Entries that are in no seat
+# are ignored, so several sizes can be kept here side by side.
+#
+#   family            an entry of `families:`; any family field can also be set here and then overrides the family
+#                     (a model without a family sets those fields itself)
+#   urls              OpenAI-compatible endpoints of the model's vLLM servers; a request goes to the least busy one
+#   concurrency       requests in flight for this model, over all its seats
+#   tensor_parallel   GPUs per replica (revalue.serve)
+#   path              optional, local directory of the weights (default: the id; vLLM and the tokenizer download it)
+#   name              optional, name in file paths and request seeds (default: the id's basename)
+#   served_name       optional, --served-model-name of the servers (default: name)
+models:
+  Qwen/Qwen3.8-27B-FP8:
+    family: qwen3
+    urls: ["http://127.0.0.1:8001/v1"]
+    concurrency: 128
+    tensor_parallel: 1
+
+  RedHatAI/gemma-4-31B-it-FP8-block:
+    family: gemma4
+    urls: ["http://127.0.0.1:8002/v1"]
+    concurrency: 128
+    tensor_parallel: 2
+
+  RedHatAI/Muse-Glimmer-30B-FP8-block:
+    family: muse_glimmer
+    urls: ["http://127.0.0.1:8003/v1"]
+    concurrency: 128
+    tensor_parallel: 1
+
+# ---------------------------------------------------------------- attempts
+pool:
+  attempts_per_trader: 5   # attempts each seat's model contributes per question (3 seats x 5 = 15 attempts)
+  replicate: 0             # replicate k uses samples k*q .. k*q+q-1 of a model (q = its seats x attempts_per_trader)
+
+# ---------------------------------------------------------------- market
+market:
+  liquidity_b: 10          # LMSR liquidity b; opening prices are proportional to (attempts behind the answer + 1)
+  budget: 10               # chips per trader per question
+  min_support: 2           # an answer is listed if at least this many attempts reached it (all answers if none is)
+  slice: 0.5               # orders are filled in slices of this many chips, round-robin over the traders
+  forced_pick:             # a reply without BELIEF lines: the trader's output is continued with "BEST ANSWER: "
+    chips: 5               #   and the answer it then names gets this order
+    belief: 60             #   and this belief (the rest is split over the other listed answers)
+  trade_off_table: false   # false: a question whose listed answers are all wrong is scored wrong without trader
+                           # calls (it cannot change the result; saves the tokens). true: trade it anyway.
+
+# ---------------------------------------------------------------- generation protocol (every model, every call)
+sampling:
+  temperature: 0.7
+  top_p: 1.0
+  top_k: -1
+  min_p: 0.0
+  presence_penalty: 0.0
+  frequency_penalty: 0.0
+  repetition_penalty: 1.0
+
+budget:
+  max_output_tokens: 32768 # per call, thinking included; capped at (context - prompt)
+  max_context: 65536       # vLLM --max-model-len
+
+seed: 0                    # run seed; every request's seed is a hash of it and the request's key
+
+# ---------------------------------------------------------------- data
+datasets:                  # all of them by default; --dataset picks one
+  - hle                    # text-only questions (2158); gated on Hugging Face: accept its terms and log in first
+  - beyondaime             # 100
+  - gpqa_diamond           # 198; options shuffled with a per-question seed
+  - mmlu_pro               # 1000, stratified by category (ids in configs/subsets/mmlu_pro.json)
+  - supergpqa              # 1000, stratified by discipline x difficulty (ids in configs/subsets/supergpqa.json)
+  - arc_agi1               # public evaluation set, 419 test inputs
+  - arc_agi2               # public evaluation set, 167 test inputs
+
+# ---------------------------------------------------------------- run
+runtime:
+  output_dir: outputs      # attempts: <output_dir>/attempts/<model>/<dataset>/generations.jsonl
+                           # market:   <output_dir>/market/<run_name>/<dataset>/
+  run_name: null           # default: the seats' model names joined by "__"
+  data_dir: data           # ARC-AGI repositories are cloned here
+  questions_in_flight: 200 # questions the market works on at once
+  request_timeout: 14400   # seconds per request
+  gpu_memory_utilization: 0.94   # revalue.serve
+  max_num_seqs: 128              # revalue.serve
